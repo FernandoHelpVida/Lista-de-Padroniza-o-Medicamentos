@@ -204,7 +204,6 @@ routerAdd(
         },
       ]
 
-      // Recuperação exaustiva e completa de todos os registros de medicamentos da base (sem limite de 30 ou 50)
       // Verificar se o usuário autenticado é médico visitador
       let isMedicoVisitador = false
       try {
@@ -214,18 +213,72 @@ routerAdd(
         }
       } catch (_) {}
 
-      // Recuperação exaustiva e completa de registros de medicamentos da base
+      // Fix 1 (performance): consulta paginada e FILTRADA no servidor
+      // (perPage 100, filtro por nome/classe dos tokens da mensagem) —
+      // nunca uma busca de até 1000 registros por mensagem.
       let allMedRecords = []
-      try {
-        const medFilter = isMedicoVisitador ? "status = 'Padronizado'" : "id != ''"
-        allMedRecords = e.app.findRecordsByFilter('medicamentos', medFilter, 'nome', 1000, 0)
-      } catch (colErr) {
-        // Fallback silencioso caso ocorra algo inesperado
-        allMedRecords = []
-      }
-
       const userMsg = body.message.trim()
       const normQuery = normalizeText(userMsg)
+
+      // Tokens da mensagem: termos pesquisáveis (>= 3 chars, sem stopwords).
+      const queryTokens = normQuery
+        .split(' ')
+        .filter(
+          (t) =>
+            t.length >= 3 &&
+            ![
+              'quais',
+              'qual',
+              'sao',
+              'temos',
+              'para',
+              'com',
+              'onde',
+              'como',
+              'lista',
+              'liste',
+              'medicamento',
+              'medicamentos',
+              'remedio',
+              'remedios',
+            ].includes(t),
+        )
+
+      // Filtro PocketBase por tokens (médico visitador só vê Padronizado).
+      const buildMedFilter = (isMedVisitador, tokens) => {
+        if (!tokens || tokens.length === 0) {
+          return isMedVisitador ? "status = 'Padronizado'" : ''
+        }
+        const tokenFilters = tokens.map((t) => '(nome ~ "' + t + '" || classe ~ "' + t + '")')
+        if (isMedVisitador) {
+          return tokenFilters.map((f) => "status = 'Padronizado' && " + f).join(' || ')
+        }
+        return tokenFilters.join(' || ')
+      }
+
+      try {
+        // Fix 1: consulta paginada e FILTRADA no servidor — perPage 100,
+        // filtro por nome/classe dos tokens da mensagem (nunca a lista
+        // completa de até 1000 medicamentos por mensagem).
+        const medFilter = buildMedFilter(isMedicoVisitador, queryTokens)
+        if (medFilter) {
+          for (let page = 0; page < 10; page++) {
+            const batch = e.app.findRecordsByFilter(
+              'medicamentos',
+              medFilter,
+              'nome',
+              100,
+              page * 100,
+            )
+            if (!batch || batch.length === 0) break
+            allMedRecords.push.apply(allMedRecords, batch)
+            if (batch.length < 100) break
+          }
+        }
+      } catch (colErr) {
+        console.error('[Agent Chat] Erro na busca de medicamentos:', colErr)
+        allMedRecords = []
+      }
 
       // Identificar se a busca é sobre alguma classe clínica ou medicamento específico
       let matchedItems = []
@@ -254,28 +307,7 @@ routerAdd(
       // 2. Se não casou via mapeamento clínico predefinido, fazer busca dinâmica ampla por tokens
       if (matchedItems.length === 0 && normQuery.length >= 3) {
         // Tentar casar diretamente em classe ou nome
-        const tokens = normQuery
-          .split(' ')
-          .filter(
-            (t) =>
-              t.length >= 3 &&
-              ![
-                'quais',
-                'qual',
-                'sao',
-                'temos',
-                'para',
-                'com',
-                'onde',
-                'como',
-                'lista',
-                'liste',
-                'medicamento',
-                'medicamentos',
-                'remedio',
-                'remedios',
-              ].includes(t),
-          )
+        const tokens = queryTokens
 
         if (tokens.length > 0) {
           matchedItems = allMedRecords.filter((med) => {
@@ -363,7 +395,7 @@ routerAdd(
         })
       }
       if (err instanceof SkipAiError) {
-        const status = err.status || 502
+        const status = err.status || 500
         return e.json(status, { error: status >= 500 ? 'Serviço de IA indisponível' : err.message })
       }
       throw err

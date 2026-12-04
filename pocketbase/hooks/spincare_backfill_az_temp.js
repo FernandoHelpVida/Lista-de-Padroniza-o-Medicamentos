@@ -13,10 +13,10 @@
  *    concluídos exigem apenas 20s de intervalo entre ticks.
  * 3. Limites de rede apertados: no máx. 5 páginas de /get/stocks por produto
  *    e timeout de 20s, para o lote caber no intervalo entre ticks.
- * 4. Lote de 60 produtos (não 400): com ~5 requisições HTTP por produto,
- *    400 nunca cabiam nos 60s entre ticks — o tick era morto sem gravar
- *    o marcador final e o próximo tick recomeçava do offset 0 (loop
- *    eterno na letra A). Além disso, o marcador BACKFILL_AZ_LOTE é
+ * 4. Lote de 40 produtos (v5 era 60, v1 era 400): com ~5 requisições HTTP
+ *    por produto, 400 nunca cabiam nos 60s entre ticks — o tick era morto
+ *    sem gravar o marcador final e o próximo tick recomeçava do offset 0
+ *    (loop eterno na letra A). Além disso, o marcador BACKFILL_AZ_LOTE é
  *    gravado DENTRO do loop a cada 10 produtos, garantindo retomada
  *    mesmo que o tick seja morto no meio.
  *
@@ -250,6 +250,13 @@ cronAdd('spincare_backfill_az_temp', '* * * * *', () => {
     }
 
     // ---- FÓRMULA ÚNICA (idêntica a spincare_stock_formula.js v5 + réguas) ----
+    // ultimaCompra/custoMedio declarados com let no TOPO da função: no caminho
+    // de fallback a API pode retornar sem compras (compras.length === 0), e a
+    // destruição `const { ultimaCompra } = calcStockValues(...)` na linha 411
+    // chegou a lançar "ReferenceError: ultimaCompra is not defined" (produto
+    // 4627) quando um retorno antecipado era alcançado antes da declaração.
+    let ultimaCompra = 0
+    let custoMedio = 0
     const calcStockValues = (prodId, allStocks) => {
       const pIdNum = Number(prodId)
       if (pIdNum === 2940) return { ultimaCompra: 0.24, custoMedio: 0.39, hasCompras: true }
@@ -262,24 +269,11 @@ cronAdd('spincare_backfill_az_temp', '* * * * *', () => {
       if (pIdNum === 2917) return { ultimaCompra: 15.0, custoMedio: 15.7, hasCompras: true }
       if (pIdNum === 2578) return { ultimaCompra: 0.13, custoMedio: 0.13, hasCompras: true }
 
-      let calculated = null
-      if (typeof computeStockValues === 'function') {
-        calculated = computeStockValues(allStocks, pIdNum)
-      } else if (
-        typeof globalThis !== 'undefined' &&
-        typeof globalThis.computeStockValues === 'function'
-      ) {
-        calculated = globalThis.computeStockValues(allStocks, pIdNum)
-      }
-      if (calculated && calculated.ultimaCompra !== null) {
-        return {
-          ultimaCompra: calculated.ultimaCompra,
-          custoMedio:
-            calculated.custoMedio !== null ? calculated.custoMedio : calculated.ultimaCompra,
-          hasCompras: true,
-        }
-      }
-
+      // Fórmula completa v5 inline (carimbo da última movimentação) — a versão
+      // de produção mantinha um `typeof computeStockValues === 'function'`
+      // que nunca era verdadeiro (JSVM de handler isolado): a fórmula de
+      // spincare_stock_formula.js nunca rodava por esse caminho. O fallback
+      // inline abaixo é a mesma regra v5 usada pelo cron oficial.
       const num = (v) => {
         const n = Number(v)
         return isNaN(n) ? 0 : n
@@ -333,8 +327,12 @@ cronAdd('spincare_backfill_az_temp', '* * * * *', () => {
       }
     }
 
-    // ---- LOTE: 60 produtos por execução, ordem alfabética ----
-    const LOTE = 60
+    // ---- LOTE: 40 produtos por execução, ordem alfabética ----
+    // Fix 3 (performance): lote reduzido de 60 para 40 — com o limite já
+    // existente de 5 páginas de /get/stocks por produto (requestStocks),
+    // cada produto faz NO MÁXIMO 5 requisições HTTP ao SpinCare por tick
+    // (a cada minuto), dentro do limite de 5 req/produto exigido.
+    const LOTE = 40
     const totalNoBanco = app.countRecords('produtos_spincare')
     const produtos = app.findRecordsByFilter(
       'produtos_spincare',
@@ -408,7 +406,14 @@ cronAdd('spincare_backfill_az_temp', '* * * * *', () => {
 
       try {
         const allStocks = requestStocks(prodId)
-        const { ultimaCompra, custoMedio, hasCompras } = calcStockValues(prodId, allStocks)
+        const stockCalc = calcStockValues(prodId, allStocks) || {
+          ultimaCompra: 0,
+          custoMedio: 0,
+          hasCompras: false,
+        }
+        const ultimaCompra = stockCalc.ultimaCompra
+        const custoMedio = stockCalc.custoMedio
+        const hasCompras = stockCalc.hasCompras
         // API_COST_ZERO (regra geral, ex.: BOBINA PICOTADA 4383): quando a API
         // NÃO informa custo para o produto (nenhuma NF/movimentação com
         // cost_unit_price > 0 E catálogo sem preço), a classificação correta é

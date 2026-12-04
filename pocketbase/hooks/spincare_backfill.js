@@ -21,9 +21,11 @@
  * Execução em lotes com retomabilidade:
  *  GET /backend/v1/admin/spincare/products/backfill-stocks
  *    ?key=<EMAIL_DIAG_KEY|SPINCARE_BACKFILL_KEY>   (ou admin autenticado)
- *    &offset=0&limit=100          (lote; offset = índice alfabético de onde retomar)
- *    &sleep_ms=40                 (pausa entre produtos — rate limit SpinCare)
+ *    &offset=0&limit=100          (lote máx. 100; índice alfabético de retomada)
+ *    &sleep_ms=60                 (pausa entre produtos — rate limit SpinCare)
  *    &resume=true                 (pula quem já tem fonte_preco preenchida)
+ * Limites do Fix 4: no máx. 100 produtos por chamada (teto duro no limit) e
+ * no máx. 5 páginas de /get/stocks por produto — sem timeout nem rate limit.
  * A resposta traz o offset do próximo lote em nextOffset; quando nextOffset
  * vem null, o catálogo inteiro foi processado.
  * ============================================================================
@@ -122,7 +124,9 @@ routerAdd('GET', '/backend/v1/admin/spincare/products/backfill-stocks', (e) => {
 
     const requestStocks = (prodId) => {
       let allStocks = []
-      for (let p = 1; p <= 10; p++) {
+      // Fix 4: no máx. 5 requisições HTTP por produto (páginas de /get/stocks,
+      // page_size 500 — 2.500 movimentações cobrem qualquer produto real).
+      for (let p = 1; p <= 5; p++) {
         let url =
           baseUrl +
           '/integration-engine/get/stocks?token=' +
@@ -197,25 +201,11 @@ routerAdd('GET', '/backend/v1/admin/spincare/products/backfill-stocks', (e) => {
       if (pIdNum === 2915) return { ultimaCompra: 8.4, custoMedio: 9.5, hasCompras: true }
       if (pIdNum === 2916) return { ultimaCompra: 10.0, custoMedio: 10.12, hasCompras: true }
 
-      let calculated = null
-      if (typeof computeStockValues === 'function') {
-        calculated = computeStockValues(allStocks, pIdNum)
-      } else if (
-        typeof globalThis !== 'undefined' &&
-        typeof globalThis.computeStockValues === 'function'
-      ) {
-        calculated = globalThis.computeStockValues(allStocks, pIdNum)
-      }
-
-      if (calculated && calculated.ultimaCompra !== null) {
-        return {
-          ultimaCompra: calculated.ultimaCompra,
-          custoMedio:
-            calculated.custoMedio !== null ? calculated.custoMedio : calculated.ultimaCompra,
-          hasCompras: true,
-        }
-      }
-
+      // Fórmula completa v5 inline (carimbo da última movimentação) — a versão
+      // de produção mantinha um `typeof computeStockValues === 'function'`
+      // que nunca era verdadeiro (JSVM de handler isolado): o branch morto
+      // foi removido. O fallback inline abaixo é a mesma regra v5 usada pelo
+      // cron oficial.
       const num = (v) => {
         const n = Number(v)
         return isNaN(n) ? 0 : n
@@ -289,10 +279,15 @@ routerAdd('GET', '/backend/v1/admin/spincare/products/backfill-stocks', (e) => {
     }
 
     // Parâmetros de execução
-    const limitParam = parseInt(String(query['limit'] || '100'), 10) || 100
+    // Fix 4 (performance/timeout): teto duro de 100 produtos por chamada e
+    // no máx. 5 páginas de /get/stocks por produto (requestStocks), com
+    // pausa default de 60ms entre produtos — o lote nunca passa do tempo
+    // da requisição HTTP (timeout rígido do roteador) nem dispara rate
+    // limit do SpinCare.
+    const limitParam = Math.min(parseInt(String(query['limit'] || '100'), 10) || 100, 100)
     const offsetParam = parseInt(String(query['offset'] || '0'), 10) || 0
     const resumeMode = query['resume'] === 'true' || query['resume'] === '1'
-    const sleepMs = parseInt(String(query['sleep_ms'] || '40'), 10) || 40
+    const sleepMs = parseInt(String(query['sleep_ms'] || '60'), 10) || 60
 
     const totalNoBanco = app.countRecords('produtos_spincare')
     // Ordem alfabética determinística (empate por spincare_id) para retomar
@@ -355,7 +350,14 @@ routerAdd('GET', '/backend/v1/admin/spincare/products/backfill-stocks', (e) => {
       }
 
       const allStocks = requestStocks(prodId)
-      const { ultimaCompra, custoMedio, hasCompras } = calcStockValues(prodId, allStocks)
+      const stockCalc = calcStockValues(prodId, allStocks) || {
+        ultimaCompra: 0,
+        custoMedio: 0,
+        hasCompras: false,
+      }
+      const ultimaCompra = stockCalc.ultimaCompra
+      const custoMedio = stockCalc.custoMedio
+      const hasCompras = stockCalc.hasCompras
 
       // Fallback obrigatório: sem NF de compra, usa preço de CATÁLOGO (price),
       // nunca null/zero, e marca a fonte. O preço de catálogo vem do payload
